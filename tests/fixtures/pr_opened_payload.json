@@ -1,0 +1,17 @@
+{
+  "action": "opened",
+  "number": 42,
+  "repository": {
+    "full_name": "octocat/hello-world",
+    "name": "hello-world",
+    "private": false
+  },
+  "pull_request": {
+    "number": 42,
+    "title": "Switch login to bcrypt",
+    "body": "Replaces plaintext password compare with bcrypt.checkpw.",
+    "user": { "login": "octocat" },
+    "head": { "ref": "feature/bcrypt-login", "sha": "deadbeefcafef00d" },
+    "base": { "ref": "main" }
+  }
+}

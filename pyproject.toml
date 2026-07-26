@@ -1,0 +1,11 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+filterwarnings = ["ignore::DeprecationWarning"]
+markers = [
+    "integration: hits the real Anthropic API; opt-in via AICR_RUN_INTEGRATION=1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
