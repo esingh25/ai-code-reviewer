@@ -1,17 +1,43 @@
 # AI Code Reviewer
 
-An AI-powered GitHub PR review assistant. Listens for `pull_request` webhooks,
-fetches the PR diff, runs a multi-pass Claude review (security → architecture →
-quality), and posts structured inline comments back to the PR.
+An AI-powered GitHub PR review assistant for teams that want a fast second
+opinion on every pull request. It listens for `pull_request` webhooks,
+fetches the diff, runs a multi-pass Claude review (security → architecture →
+quality), and posts structured inline comments back to the PR — so human
+reviewers spend their time on design, not on spotting the leaked credential
+on line 12.
 
-> **Status:** All four phases complete, plus a small React dashboard —
-> GitHub webhook with HMAC + rate limiting, structured-diff parsing,
-> multi-pass Claude review engine, inline comment posting, Celery async
-> pipeline with retries, Postgres persistence via Alembic migrations,
-> review/feedback REST API, structured logging with correlation IDs,
-> Prometheus metrics, opt-in end-to-end test against the real Claude API,
-> and a Vite + React + TypeScript dashboard for review history, severity
-> trends, and category breakdowns per repo.
+> **Status:** All four phases complete, plus a React dashboard — GitHub
+> webhook with HMAC + rate limiting (`app/webhooks/github.py`),
+> structured-diff parsing (`app/github_client/diff_parser.py`), multi-pass
+> Claude review engine (`app/ai/reviewer.py`), inline comment posting,
+> Celery async pipeline with retries (`app/tasks/celery_tasks.py`), Postgres
+> persistence via Alembic migrations (`alembic/`), review/feedback REST API
+> (`app/api/`), structured logging with correlation IDs, Prometheus metrics
+> (`app/observability/`), and a Vite + React + TS dashboard (`frontend/`).
+
+## Sample output
+
+What the worker posts on a PR (this is real output of the markdown renderer
+in `app/github_client/client.py` — reproduce it locally with zero API keys
+via `python demo_offline.py`; full walkthrough in [DEMO.md](DEMO.md)):
+
+```markdown
+## AI Code Review — 🟠 **MAJOR**
+
+Significant issues to address before merging. 2 comment(s) across security,
+architecture, and quality passes.
+
+- Login now hashes with bcrypt; log line leaks the username at INFO level.
+- Change is well-scoped to the auth module.
+- New helper lacks type hints.
+
+<sub>Reviewed by `claude-sonnet-4-6`. This is an automated review; treat it
+as a second opinion, not a gate.</sub>
+```
+
+Each finding also lands as an inline comment on the changed line, with a
+GitHub ```suggestion block the author can commit in one click.
 
 ## Architecture
 
@@ -32,6 +58,10 @@ quality), and posts structured inline comments back to the PR.
                                               (inline comments)
 ```
 
+Deep dive — module responsibilities, the merge algorithm, chunking strategy,
+failure-handling matrix, and design decisions — in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Tech stack
 
 | Layer            | Choice                              |
@@ -39,7 +69,7 @@ quality), and posts structured inline comments back to the PR.
 | API              | FastAPI + Uvicorn                   |
 | Webhooks         | `X-Hub-Signature-256` HMAC verified |
 | GitHub client    | PyGithub + raw-diff via httpx       |
-| Diff parsing     | `unidiff`                            |
+| Diff parsing     | `unidiff`                           |
 | AI               | Anthropic SDK · `claude-sonnet-4-6` |
 | Async jobs       | Celery + Redis                      |
 | Persistence      | PostgreSQL via SQLAlchemy 2.0       |
@@ -50,7 +80,7 @@ quality), and posts structured inline comments back to the PR.
 ## Quick start
 
 ```bash
-git clone <this repo>
+git clone https://github.com/esingh25/ai-code-reviewer.git
 cd ai-code-reviewer
 cp .env.example .env       # fill in real secrets
 docker compose up --build  # api + worker + db + redis
@@ -65,6 +95,10 @@ export $(cat .env | xargs)
 uvicorn app.main:app --reload
 ```
 
+No secrets yet? `python demo_offline.py` runs the parser + review-merge +
+comment-rendering pipeline offline, and `pytest -q` runs the whole suite —
+neither needs a single real credential.
+
 ### Pointing GitHub at your dev box
 
 1. In your repo: **Settings → Webhooks → Add webhook**.
@@ -75,42 +109,91 @@ uvicorn app.main:app --reload
 
 A `ping` event arrives on save; the server replies `{"status": "pong"}`.
 
+## API reference
+
+Routes live in `app/api/reviews.py`, `app/api/generate.py`, and
+`app/webhooks/github.py`; request/response models in
+`app/models/schemas.py`. Interactive docs at `/docs` (FastAPI's built-in
+OpenAPI UI) once the server is running.
+
+| Method + path | Purpose | Returns |
+|---|---|---|
+| `POST /webhooks/github` | GitHub entry point; HMAC-verified, rate-limited (120/min/IP) | `202` `{status, task_id, repo, pr}` |
+| `GET /reviews/{review_id}` | One stored review with its inline comments | `200` `StoredReview`, `404` if missing |
+| `GET /reviews?repo=o/r&pr=&limit=` | Newest-first review list (per PR, or repo-wide) | `200` `[StoredReview]` |
+| `GET /repos` | Repos with ≥1 review, counts + last activity (dashboard dropdown) | `200` `[RepoStat]` |
+| `GET /stats?repo=o/r&days=30` | Severity-by-day (zero-filled) + category mix in one round trip | `200` `RepoStats` |
+| `POST /reviews/rerun` | Re-queue a review: `{repo_full_name, pr_number}` | `202` `{status, task_id}` |
+| `POST /feedback` | 👍/👎 a comment: `{comment_id, rating: ±1, note?}` | `201`, `404` on bad id, `400` on bad rating |
+| `POST /pr-description` | Claude-suggested PR description (sync, no persistence) | `200` `{title, summary, changes, testing_notes}` |
+| `GET /health` · `GET /metrics` | Liveness · Prometheus exposition | `200` |
+
+Example — `GET /reviews/1` (captured from the running app; full body and a
+`GET /stats` example in [DEMO.md](DEMO.md)):
+
+```json
+{
+  "id": 1,
+  "repo_full_name": "octocat/hello-world",
+  "pr_number": 42,
+  "severity": "major",
+  "model_version": "claude-sonnet-4-6",
+  "processing_time_ms": 41876,
+  "comments": [
+    {
+      "id": 1,
+      "file": "app/auth.py",
+      "line": 12,
+      "category": "security",
+      "severity": "major",
+      "message": "Logging the username on every successful login writes PII into app logs; log a stable user id instead.",
+      "suggestion": "        log.info(\"login ok for user_id=%s\", user.id)"
+    }
+  ]
+}
+```
+
 ## Project layout
 
 ```
 ai-code-reviewer/
 ├── app/
-│   ├── main.py                FastAPI app factory + /health
+│   ├── main.py                FastAPI app factory + /health + /metrics
 │   ├── config.py              Settings (pydantic-settings)
 │   ├── webhooks/github.py     POST /webhooks/github (HMAC verified)
 │   ├── github_client/
-│   │   ├── client.py          PR/commits/comments fetch (PyGithub + httpx)
+│   │   ├── client.py          PR fetch + review posting + comment markdown
 │   │   └── diff_parser.py     Unified-diff → structured ParsedDiff
-│   ├── ai/                    Phase 2 — prompts, context, reviewer
+│   ├── ai/                    prompts, context builder + chunking, reviewer
+│   ├── api/                   reviews/stats/feedback + pr-description routes
 │   ├── models/schemas.py      Pydantic models shared across layers
-│   ├── db/                    Phase 3 — SQLAlchemy engine + ORM
-│   └── tasks/celery_tasks.py  Phase 3 — review job queue
-├── tests/
-│   ├── conftest.py
-│   ├── test_webhook.py        signature verify + event routing
-│   ├── test_diff_parser.py    structured diff output
-│   └── fixtures/              sample diff + PR payload
-├── frontend/                 Vite + React + TS dashboard (stretch goal)
-├── alembic/                  Migrations (baseline 0001_initial_schema)
-├── Dockerfile · docker-compose.yml · pyproject.toml · alembic.ini
+│   ├── db/                    SQLAlchemy engine, ORM models, repository
+│   ├── observability/         structlog + correlation ids, Prometheus, slowapi
+│   └── tasks/celery_tasks.py  run_review job: retries, persist-then-post
+├── tests/                     11 test modules + fixtures (see below)
+├── frontend/                  Vite + React + TS dashboard
+├── alembic/                   Migrations (baseline 0001_initial_schema)
+├── demo_offline.py            Zero-key runnable demo (see DEMO.md)
+├── ARCHITECTURE.md · DEMO.md
+├── Dockerfile · docker-compose.yml · pyproject.toml
 └── .github/workflows/ci.yml
 ```
 
 ## Tests
 
 ```bash
-pytest -q
+pytest -q          # → 70 passed, 1 skipped (opt-in live-API test)
 ```
 
-Test envvars are seeded in `tests/conftest.py`, so the suite runs with no
-real secrets configured.
+Unit + integration coverage across the webhook (signature verify, event
+routing), diff parser, context builder/chunking, reviewer merge logic,
+Celery task wiring, repository layer, stats aggregation, API endpoints, and
+observability — see `tests/`. Env vars are seeded in `tests/conftest.py`, so
+the suite needs no real secrets. Lint config (ruff) lives in
+`pyproject.toml`; CI runs ruff + pytest on every PR and push to main.
 
-To run the opt-in integration test (real Anthropic API call, costs a few cents):
+The opt-in end-to-end test hits the real Claude API on a contrived
+SQL-injection diff (costs a few cents):
 
 ```bash
 AICR_RUN_INTEGRATION=1 ANTHROPIC_API_KEY=sk-ant-... pytest -m integration -q
@@ -118,60 +201,45 @@ AICR_RUN_INTEGRATION=1 ANTHROPIC_API_KEY=sk-ant-... pytest -m integration -q
 
 ## Dashboard
 
-A small React + Vite + TypeScript dashboard lives in `frontend/`. It hits
-the FastAPI `GET /repos`, `GET /reviews?repo=...`, and `GET /stats?repo=...`
-endpoints to render review history, a stacked-area severity-over-time chart
-(via Recharts), and a categories bar chart per repo.
+A React + Vite + TypeScript dashboard lives in `frontend/`. It hits
+`GET /repos`, `GET /reviews?repo=...`, and `GET /stats?repo=...` to render
+review history, a stacked-area severity-over-time chart (Recharts), and a
+category breakdown per repo.
 
 ```bash
 cd frontend
 npm install
-npm run dev   # http://localhost:5173 — proxies to the API on :8000
+npm run dev   # http://localhost:5173 — calls the API on :8000 (dev CORS allows it)
 ```
-
-CORS for `http://localhost:5173` is enabled on the backend in
-`APP_ENV=development`; production should serve the static `dist/` output
-from the same origin as the API.
-
-## Roadmap
-
-- [x] **Phase 1 — GitHub integration.** Webhook receiver with HMAC verification,
-      PR fetch via PyGithub, unified-diff → structured per-hunk parser.
-- [x] **Phase 2 — AI review engine.** Multi-pass Claude reviewer
-      (security / architecture / quality) running in parallel via
-      `asyncio.gather`. Structured outputs via `output_config.format` so the
-      JSON shape is API-enforced. Per-file chunking for oversized diffs.
-      Inline comment posting (line + side) and top-level summary with severity
-      badge.
-- [x] **Phase 3 — Async + persistence.** Celery job pipeline (Redis broker,
-      acks-late, exponential backoff on Anthropic/GitHub transient failures).
-      Postgres review history with `model_version` and `processing_time_ms`
-      on every row. `GET /reviews/{review_id}`, `GET /reviews?repo=&pr=`,
-      `POST /feedback`. Webhook returns 202 with the Celery task id and the
-      pipeline runs out-of-band.
-- [x] **Phase 4 — Production hardening.** Rate limiting on the webhook
-      (slowapi, 120/min per IP), structured logging via structlog with a
-      `correlation_id` contextvar propagated from `X-GitHub-Delivery` through
-      the Celery task and every log line it emits. Prometheus `/metrics`
-      with counters for webhook receipts and review outcomes plus a
-      histogram for end-to-end review latency. Alembic baseline migration
-      (`alembic upgrade head` runs before the API in docker-compose).
-      Opt-in integration test (`AICR_RUN_INTEGRATION=1`) that runs the full
-      multi-pass review against the real Claude API on a contrived
-      SQL-injection diff. CI workflow runs ruff + pytest on every push and
-      publishes the Docker image to GHCR on merge to main.
 
 ## Key design decisions
 
-* **Why multi-pass prompting (Phase 2).** Each pass has a narrower lens, which
-  improves precision (a "minor" rating on a security rubric is dangerous) and
-  caches better across re-reviews. Tradeoff: more API calls per PR. We accept
-  the cost for quality.
-* **Why Celery over threading (Phase 3).** Reliability (jobs survive worker
-  crashes), retries with backoff (GitHub + Anthropic 5xx and rate limits are
-  routine), and observability (per-task latency histograms for free).
-* **Why we store `model_version` in `pr_reviews` (Phase 3).** Reproducibility
-  and regression hunting when we bump Claude model versions.
-* **Diffs that exceed the context window (Phase 2).** We'll chunk per-file and
-  fan out passes over chunks, then merge. Files that exceed the per-file budget
-  on their own get summarized.
+* **Multi-pass over single-prompt.** Narrow rubrics improve precision — a
+  "minor" on a security-only rubric means something. Passes run in parallel
+  (`asyncio.gather`), so latency is one round trip. Cost: 3x API calls.
+* **Structured outputs.** Each pass gets a JSON schema via
+  `output_config.format`; the API enforces the shape, so no
+  markdown-fence-stripping fallbacks.
+* **Celery over threading.** Jobs survive worker crashes (acks-late),
+  transient Anthropic/GitHub failures retry with exponential backoff.
+* **Persist before posting.** A review is saved to Postgres before GitHub
+  posting is attempted — a 422 (force-pushed lines) can't lose the review.
+* **`model_version` on every row.** Reproducibility and regression hunting
+  when the Claude model is bumped.
+
+More in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Roadmap
+
+- [x] **Phase 1** — webhook receiver with HMAC verification, PR fetch,
+      unified-diff → structured per-hunk parser.
+- [x] **Phase 2** — multi-pass Claude reviewer with per-file chunking for
+      oversized diffs, inline comment posting with severity badges.
+- [x] **Phase 3** — Celery pipeline, Postgres history, review/feedback API;
+      webhook returns 202 + task id.
+- [x] **Phase 4** — rate limiting, correlation-id logging, Prometheus
+      metrics, Alembic migrations, opt-in live-API e2e test, CI.
+- [ ] GitLab support — MR webhook + client adapters exist
+      (`app/webhooks/gitlab.py`, `app/gitlab_client/client.py`) and the
+      worker routes on `source`; the GitLab router is not yet mounted in
+      `app/main.py`.

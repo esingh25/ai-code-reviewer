@@ -6,6 +6,8 @@ exercise the round trips that the Celery task and the API endpoints rely on.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 from sqlalchemy.exc import IntegrityError
 
@@ -92,10 +94,14 @@ class TestListReviewsForPR:
         a = save_review(
             db_session, ctx=_ctx(sha="aaa"), result=_result(), processing_time_ms=10
         )
-        db_session.commit()
         b = save_review(
             db_session, ctx=_ctx(sha="bbb"), result=_result(), processing_time_ms=20
         )
+        # Set distinct timestamps explicitly: back-to-back ``datetime.utcnow()``
+        # calls can collide within the OS clock resolution (~15 ms on Windows),
+        # which would make the ORDER BY a tie and this test flaky.
+        a.created_at = datetime(2026, 1, 1, 12, 0, 0)
+        b.created_at = datetime(2026, 1, 1, 12, 0, 1)
         db_session.commit()
 
         rows = list_reviews_for_pr(db_session, "octocat/hello-world", 42)
